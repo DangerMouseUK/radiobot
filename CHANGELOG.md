@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **A voice connection whose resume Discord refuses is back in seconds instead of about 30 s.** When Discord's voice connection closed and the voice library tried to resume it, Discord's voice server sometimes answered at once with an HTTP server error (such as 521 or 522). The resume could not succeed, but the bot waited until the connection had been stuck for 30 s before joining the voice channel again from scratch, so listeners heard about half a minute of silence. Now the bot joins again from scratch as soon as the resume is refused, with the usual reconnect delays, and logs `voice connection resume refused; joining again from scratch` as a warning. Only a server error during an interruption counts; a connection that hangs without one still waits for the 30 s check. It works the same with `VOICE_THREAD=worker`, and costs nothing per packet.
 
+### Security
+
+- `ws`, the WebSocket library that discord.js and the voice library use for their connections to Discord, is updated to 8.23.1 (was 8.22.1). In versions before 8.23.0, the other end of a connection could flood it with pings while reading nothing back, so the automatic replies piled up in memory until the process ran out ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)). The bot connects only to Discord, so it was not exposed to an arbitrary peer, but the dependency audit rates the advisory high.
+
 ## [1.5.3] - 2026-11-20
 
 A voice connection stuck after a failed resume comes back about 15 s sooner, and the voice channel status is set again after Discord refuses a request.
