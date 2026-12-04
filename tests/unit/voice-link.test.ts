@@ -95,6 +95,7 @@ const {
   VOICE_STUCK_MS,
   discordVoiceLinkFactory,
   guardConnection,
+  refusedHandshakeStatus,
   timePackets,
 } = await import('../../src/voice/link.ts');
 const { NetworkingStatusCode } = await import('@discordjs/voice');
@@ -677,7 +678,9 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     // The library has already sent the voice join and Discord never answered it: re-sending the same
     // join would only wait another 15 s. The session's handling of a lost link joins again from
     // scratch: a new voice session and server.
-    expect(events.recovering).toEqual([{ step: 'fresh', status: 'signalling', afterMs: VOICE_STUCK_MS }]);
+    expect(events.recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+    ]);
     expect(events.lost).toEqual(['reconnect_failed']);
     expect(connection.state.status).toBe('destroyed');
     expect(connection.rejoins).toBe(0);
@@ -691,13 +694,15 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     // A voice server came, but the new connection never became ready.
     connection.setState({ status: 'connecting' });
     await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS);
-    expect(events.recovering).toEqual([{ step: 'rejoin', status: 'connecting', afterMs: VOICE_STUCK_MS }]);
+    expect(events.recovering).toEqual([
+      { step: 'rejoin', cause: 'stuck', status: 'connecting', afterMs: VOICE_STUCK_MS },
+    ]);
     expect(connection.rejoins).toBe(1);
     expect(events.lost).toEqual([]);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(events.recovering).toEqual([
-      { step: 'rejoin', status: 'connecting', afterMs: VOICE_STUCK_MS },
-      { step: 'fresh', status: 'signalling', afterMs: VOICE_STUCK_MS + 15_000 },
+      { step: 'rejoin', cause: 'stuck', status: 'connecting', afterMs: VOICE_STUCK_MS },
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS + 15_000 },
     ]);
     expect(events.lost).toEqual(['reconnect_failed']);
     expect(connection.state.status).toBe('destroyed');
@@ -747,7 +752,9 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     await vi.advanceTimersByTimeAsync(5_000);
     connection.setState({ status: 'signalling' });
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(events.recovering).toEqual([{ step: 'fresh', status: 'signalling', afterMs: VOICE_STUCK_MS }]);
+    expect(events.recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+    ]);
     // One step, once: the link is gone, and so is its timer.
     await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 3);
     expect(events.recovering).toHaveLength(1);
@@ -780,7 +787,190 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     await vi.advanceTimersByTimeAsync(0);
     expect(reconnected).toBe(1);
     await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS);
-    expect(recovering).toEqual([{ step: 'rejoin', status: 'connecting', afterMs: VOICE_STUCK_MS }]);
+    expect(recovering).toEqual([
+      { step: 'rejoin', cause: 'stuck', status: 'connecting', afterMs: VOICE_STUCK_MS },
+    ]);
+  });
+});
+
+describe('DiscordVoiceLink: a resume that Discord refuses', () => {
+  /** The `ws` library's error for a handshake answered with `status` instead of 101. */
+  const refusal = (status: number) => new Error(`Unexpected server response: ${status}`);
+
+  /** A voice WebSocket that closed (1006), so the library is resuming on a new one. */
+  async function resuming() {
+    vi.useFakeTimers();
+    const { connection, link } = await connect();
+    const ws = new EventEmitter();
+    connection.setState({ status: 'ready', networking: { state: { code: NetworkingStatusCode.Ready, ws } } });
+    const events = {
+      recovering: [] as unknown[],
+      errors: [] as string[],
+      lost: [] as string[],
+      reconnected: 0,
+    };
+    link.on('recovering', (info) => events.recovering.push(info));
+    link.on('connectionError', (err) => events.errors.push(err.message));
+    link.on('lost', (reason) => events.lost.push(reason));
+    link.on('reconnected', () => events.reconnected++);
+    ws.once('close', () =>
+      connection.setState({
+        status: 'connecting',
+        networking: { state: { code: NetworkingStatusCode.Resuming, ws: new EventEmitter() } },
+      }),
+    );
+    ws.emit('close', { code: 1006 });
+    return { connection, link, events };
+  }
+
+  /**
+   * What the library does with a refused resume, in one go: the new socket's error reaches the
+   * connection, then its close makes the library give the resume up, move to `signalling` and send
+   * the gateway's voice join. Returns whether the connection was still there to send it.
+   */
+  function refuse(connection: FakeConnection, status: number): boolean {
+    connection.emit('error', refusal(status));
+    connection.setState({ status: 'signalling' });
+    return connection.state.status === 'signalling';
+  }
+
+  it('reads only a server error from a refused WebSocket handshake', () => {
+    expect(refusedHandshakeStatus(refusal(521))).toBe(521);
+    expect(refusedHandshakeStatus(refusal(522))).toBe(522);
+    expect(refusedHandshakeStatus(refusal(500))).toBe(500);
+    expect(refusedHandshakeStatus(refusal(599))).toBe(599);
+    expect(refusedHandshakeStatus(refusal(403))).toBeNull();
+    expect(refusedHandshakeStatus(refusal(429))).toBeNull();
+    expect(refusedHandshakeStatus(new Error('Unexpected server response: 5210'))).toBeNull();
+    expect(refusedHandshakeStatus(new Error('read ECONNRESET'))).toBeNull();
+    expect(refusedHandshakeStatus('Unexpected server response: 521')).toBeNull();
+  });
+
+  it('joins again from scratch at once when the resume is refused with a 521 or 522', async () => {
+    for (const status of [521, 522]) {
+      const { connection, events } = await resuming();
+      await vi.advanceTimersByTimeAsync(50);
+      // The library still sends its voice join after moving to signalling: nothing is torn down under it.
+      expect(refuse(connection, status)).toBe(true);
+      expect(events.recovering).toEqual([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events.errors).toEqual([`Unexpected server response: ${status}`]);
+      expect(events.recovering).toEqual([
+        { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 50 },
+      ]);
+      expect(events.lost).toEqual(['reconnect_failed']);
+      expect(connection.state.status).toBe('destroyed');
+      expect(connection.rejoins).toBe(0);
+      // The stuck timer went with the link: nothing more happens.
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 2);
+      expect(events.recovering).toHaveLength(1);
+      vi.useRealTimers();
+    }
+  });
+
+  it('acts on a refusal that comes late in the interruption, or after the move to signalling', async () => {
+    const late = await resuming();
+    await vi.advanceTimersByTimeAsync(19_000);
+    refuse(late.connection, 522);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(late.events.recovering).toEqual([
+      { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 19_000 },
+    ]);
+    vi.useRealTimers();
+
+    const closedFirst = await resuming();
+    closedFirst.connection.setState({ status: 'signalling' });
+    closedFirst.connection.emit('error', refusal(521));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(closedFirst.events.recovering).toEqual([
+      { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 0 },
+    ]);
+    expect(closedFirst.events.lost).toEqual(['reconnect_failed']);
+  });
+
+  it('joins again from scratch once, however many refusals arrive', async () => {
+    const { connection, link, events } = await resuming();
+    refuse(connection, 521);
+    connection.emit('error', refusal(522));
+    connection.setState({ status: 'signalling' });
+    await vi.advanceTimersByTimeAsync(0);
+    connection.emit('error', refusal(521));
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 2);
+    expect(events.recovering).toHaveLength(1);
+    expect(events.lost).toEqual(['reconnect_failed']);
+    // The link is gone; the session joins again with a new one, after its own backoff.
+    expect(link.listenerCount('recovering')).toBe(0);
+  });
+
+  it('still waits for the stuck timer when the connection hangs without a refusal', async () => {
+    const { connection, events } = await resuming();
+    // Errors that aren't a server's refusal of the handshake change nothing.
+    connection.emit('error', refusal(403));
+    connection.emit('error', new Error('read ECONNRESET'));
+    connection.setState({ status: 'signalling' });
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS - 1);
+    expect(events.recovering).toEqual([]);
+    expect(events.lost).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+    ]);
+  });
+
+  it('ignores a refusal outside an interruption, and forgets one once the connection is back', async () => {
+    vi.useFakeTimers();
+    const { connection, link } = await connect();
+    const recovering: unknown[] = [];
+    link.on('recovering', (info) => recovering.push(info));
+    // Ready: not part of any interruption.
+    connection.emit('error', refusal(521));
+    // A refused attempt that the library's own rejoin then brings back.
+    connection.setState({ status: 'connecting' });
+    connection.emit('error', refusal(521));
+    connection.setState({ status: 'ready' });
+    // A later interruption that hangs silently is the stuck timer's.
+    connection.setState({ status: 'signalling' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recovering).toEqual([]);
+    expect(connection.state.status).toBe('signalling');
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS);
+    expect(recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+    ]);
+  });
+
+  it('leaves a refusal during a reconnect that is already under way to that reconnect', async () => {
+    const { connection, events } = await resuming();
+    let rejoins = 0;
+    connection.rejoin = () => {
+      rejoins++;
+      connection.emit('error', refusal(521));
+      connection.setState({ status: 'signalling' });
+    };
+    // The adapter was gone, so the library gave up: the link's reconnect loop takes over.
+    connection.setState({ status: 'disconnected', reason: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.recovering).toEqual([]);
+    // Each attempt waits up to 15 s for the library and 15 s after its own rejoin.
+    await vi.advanceTimersByTimeAsync(5 * 30_000);
+    // The loop ran its five rejoins without the refusals cutting across it, then gave up once.
+    expect(rejoins).toBe(5);
+    expect(events.recovering).toEqual([]);
+    expect(events.lost).toEqual(['reconnect_failed']);
+  });
+
+  it('ignores a refusal once the link is detached or destroyed', async () => {
+    for (const end of ['detach', 'destroy'] as const) {
+      const { connection, link, events } = await resuming();
+      link[end]();
+      connection.emit('error', refusal(521));
+      if (end === 'detach') connection.setState({ status: 'signalling' });
+      await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS);
+      expect(events.recovering).toEqual([]);
+      if (end === 'detach') expect(connection.state.status).toBe('signalling');
+      vi.useRealTimers();
+    }
   });
 });
 

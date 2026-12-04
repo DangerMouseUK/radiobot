@@ -44,7 +44,10 @@ export interface VoiceLinkEvents {
   interrupted: [info: VoiceInterruption];
   /** The voice connection is ready again after an interruption. */
   restored: [info: VoiceRestore];
-  /** The connection has not been ready for `VOICE_STUCK_MS` and the link is acting on it. */
+  /**
+   * The link is acting on a connection that isn't coming back by itself: not ready for
+   * `VOICE_STUCK_MS`, or its resume refused by Discord's voice server.
+   */
   recovering: [info: VoiceRecovery];
   /** The live queue dropped audio to stay near live (the connect burst, or a backlog after a break). */
   caughtUp: [event: LiveCatchUp];
@@ -81,9 +84,15 @@ export interface VoiceRecovery {
    * `rejoin`: asks Discord for a voice server on the same connection (only when the library isn't
    * already waiting for one). `fresh`: the link gives the connection up and the session joins from
    * scratch (a new voice session, so a new voice server); straight away when the connection is
-   * stuck in `signalling`, or after a rejoin that didn't bring it back.
+   * stuck in `signalling` or its resume was refused, or after a rejoin that didn't bring it back.
    */
   step: 'rejoin' | 'fresh';
+  /**
+   * `stuck`: not ready `VOICE_STUCK_MS` into the interruption. `refused`: during the interruption,
+   * Discord's voice server answered the voice WebSocket's handshake with an HTTP server error
+   * (5xx, such as 521 or 522), so the library gave the resume up and is waiting on Discord again.
+   */
+  cause: 'stuck' | 'refused';
   /** The connection's status when the link acted (`signalling`, `connecting` …). */
   status: string;
   /** How long the connection had not been ready, ms. */
@@ -103,6 +112,20 @@ export const VOICE_STUCK_MS = 30_000;
 
 /** How long a rejoin is given to make the connection ready, ms. */
 const REJOIN_WAIT_MS = 15_000;
+
+/** The `ws` library's error for a WebSocket handshake answered with an HTTP status other than 101. */
+const HANDSHAKE_REFUSED = /^Unexpected server response: (\d{3})$/;
+
+/**
+ * The HTTP status of a voice WebSocket handshake that the server refused with a server error (5xx,
+ * such as 521 or 522 from the proxy in front of a voice server), or null for any other error.
+ */
+export function refusedHandshakeStatus(error: unknown): number | null {
+  if (!(error instanceof Error)) return null;
+  const match = HANDSHAKE_REFUSED.exec(error.message);
+  const status = match ? Number(match[1]) : 0;
+  return status >= 500 && status <= 599 ? status : null;
+}
 
 /** How a stream is to be played. */
 export interface PlayOptions {
@@ -256,6 +279,8 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
     skippedMs: number;
     /** When the player entered its current status during the outage. */
     mark: number;
+    /** Discord's voice server refused a handshake (5xx) during the outage, and the link hasn't acted yet. */
+    refused: boolean;
   } | null = null;
   /** The close code of the voice WebSocket that closed last, read when the interruption begins. */
   #closeCode: number | null = null;
@@ -319,9 +344,13 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
       if (state.status === VoiceConnectionStatus.Disconnected) {
         void this.#reconnect(() => this.#onDisconnected(state));
       } else if (state.status === VoiceConnectionStatus.Destroyed) this.#markLost('destroyed');
+      else if (this.#outage?.refused) this.#actOnRefusal();
     };
     connection.on('stateChange', this.#onConnectionState);
-    this.#onConnectionError = (error) => this.emit('connectionError', error);
+    this.#onConnectionError = (error) => {
+      this.emit('connectionError', error);
+      this.#noteRefusal(error);
+    };
     guardConnection(connection);
     connection.on('error', this.#onConnectionError);
   }
@@ -426,9 +455,13 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
    * that isn't ready within `REJOIN_WAIT_MS`, the link gives the connection up as above.
    */
   async #onStuck(): Promise<void> {
-    const afterMs = () => Math.max(0, Date.now() - (this.#outage?.since ?? Date.now()));
     if (this.connection.state.status !== VoiceConnectionStatus.Signalling) {
-      this.emit('recovering', { step: 'rejoin', status: this.connection.state.status, afterMs: afterMs() });
+      this.emit('recovering', {
+        step: 'rejoin',
+        cause: 'stuck',
+        status: this.connection.state.status,
+        afterMs: this.#outageMs(),
+      });
       this.connection.rejoin();
       try {
         await entersState(this.connection, VoiceConnectionStatus.Ready, REJOIN_WAIT_MS);
@@ -439,9 +472,62 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
       }
       if (this.#destroyed || this.connection.state.status === VoiceConnectionStatus.Destroyed) return;
     }
-    this.emit('recovering', { step: 'fresh', status: this.connection.state.status, afterMs: afterMs() });
+    this.#joinAfresh('stuck');
+  }
+
+  /**
+   * Gives the connection up as `reconnect_failed`, so the session's handling of a lost link joins
+   * again from scratch (a new voice session, so a new voice server), with its own backoff and notice.
+   */
+  #joinAfresh(cause: VoiceRecovery['cause']): void {
+    this.emit('recovering', {
+      step: 'fresh',
+      cause,
+      status: this.connection.state.status,
+      afterMs: this.#outageMs(),
+    });
     this.#markLost('reconnect_failed');
     this.destroy();
+  }
+
+  /** How long the connection has not been ready, ms (0 outside an interruption). */
+  #outageMs(): number {
+    return Math.max(0, Date.now() - (this.#outage?.since ?? Date.now()));
+  }
+
+  /**
+   * An error from the connection during an interruption. Only a handshake that Discord's voice
+   * server refused with a server error (5xx) counts: an error outside an interruption, or any other
+   * error, is left to the library and the stuck timer.
+   */
+  #noteRefusal(error: Error): void {
+    if (this.#destroyed || !this.#outage || this.ready) return;
+    if (refusedHandshakeStatus(error) === null) return;
+    this.#outage.refused = true;
+    this.#actOnRefusal();
+  }
+
+  /**
+   * The resume's handshake was refused, so the library closes its networking, re-sends the gateway's
+   * voice join and waits in `signalling` for a voice server, with no timeout of its own: the case the
+   * stuck timer finds 30 s later. Discord refusing the resume says it isn't coming back, so the link
+   * joins again from scratch now, once the connection is in `signalling` (the refusal's error comes
+   * just before the close that puts it there). Once per interruption, and never while a reconnect is
+   * under way; the session's backoff spaces out the fresh joins. The stuck timer stays armed as the
+   * backstop for a connection that hangs without an error.
+   */
+  #actOnRefusal(): void {
+    const outage = this.#outage;
+    if (!outage?.refused || this.#destroyed || this.ready || this.#reconnecting) return;
+    if (this.connection.state.status !== VoiceConnectionStatus.Signalling) return;
+    outage.refused = false;
+    // Deferred: this runs inside the library's own handling of the close, which goes on to send the
+    // gateway's voice join from the state it has just set; a connection destroyed under it would throw.
+    queueMicrotask(() => {
+      if (this.#outage !== outage || this.#destroyed || this.ready || this.#reconnecting) return;
+      if (this.connection.state.status !== VoiceConnectionStatus.Signalling) return;
+      void this.#reconnect(async () => this.#joinAfresh('refused'));
+    });
   }
 
   async #onDisconnected(state: {
@@ -514,7 +600,7 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
     const closeCode = this.#closeCode;
     this.#closeCode = null;
     const now = Date.now();
-    this.#outage = { since: now, skippedMs: 0, mark: now };
+    this.#outage = { since: now, skippedMs: 0, mark: now, refused: false };
     this.#armStuckTimer();
     this.emit('interrupted', { status: state.status, resuming, closeCode });
   }

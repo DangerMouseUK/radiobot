@@ -525,11 +525,13 @@ describe('VoiceThread: audio', () => {
     const link = await t.factory()(channel().channel);
     const seen: unknown[] = [];
     link.on('recovering', (info) => seen.push(info));
-    const rejoin = { step: 'rejoin', status: 'signalling', afterMs: 30_000 } as const;
-    const fresh = { step: 'fresh', status: 'signalling', afterMs: 45_000 } as const;
+    const rejoin = { step: 'rejoin', cause: 'stuck', status: 'signalling', afterMs: 30_000 } as const;
+    const fresh = { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: 45_000 } as const;
+    const refused = { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 60 } as const;
     h.links[0]!.emit('recovering', rejoin);
     h.links[0]!.emit('recovering', fresh);
-    await vi.waitFor(() => expect(seen).toEqual([rejoin, fresh]));
+    h.links[0]!.emit('recovering', refused);
+    await vi.waitFor(() => expect(seen).toEqual([rejoin, fresh, refused]));
   });
 
   it('tells the worker’s live queue how much audio arrives in one go', async () => {
