@@ -307,14 +307,42 @@ describe('GuildSession: connection state', () => {
     const t = setup({ logs });
     await t.session.play('mypack:my-station', 'voice-1', 'u1');
     t.links[0]!.emit('interrupted', { status: 'connecting', resuming: true, closeCode: 1006 });
-    t.links[0]!.emit('recovering', { step: 'rejoin', status: 'signalling', afterMs: 30_000 });
-    t.links[0]!.emit('recovering', { step: 'fresh', status: 'signalling', afterMs: 45_000 });
+    t.links[0]!.emit('recovering', { step: 'rejoin', cause: 'stuck', status: 'signalling', afterMs: 30_000 });
+    t.links[0]!.emit('recovering', { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: 45_000 });
     const stuck = logs.filter((l) => String(l.msg).includes('stuck'));
     expect(stuck).toMatchObject([
       { level: 40, msg: 'voice connection stuck; rejoining', status: 'signalling', afterMs: 30_000 },
       { level: 40, msg: 'voice connection stuck; joining again from scratch', afterMs: 45_000 },
     ]);
     expect(t.metrics.get('voice.stuck')).toBe(2);
+  });
+
+  it('warns when a refused resume makes the link join again from scratch, and rejoins after the backoff', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const t = setup({ logs, timings: { reconnectBackoff: [40, 40] } });
+    await t.session.play('mypack:my-station', 'voice-1', 'u1');
+    const link = t.links[0]!;
+    link.emit('interrupted', { status: 'connecting', resuming: true, closeCode: 1006 });
+    link.emit('connectionError', new Error('Unexpected server response: 521'));
+    link.emit('recovering', { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 60 });
+    link.emit('lost', 'reconnect_failed');
+    expect(logs.filter((l) => String(l.msg).startsWith('voice connection'))).toMatchObject([
+      { level: 30, msg: 'voice connection resuming' },
+      { level: 40, msg: 'voice connection error' },
+      {
+        level: 40,
+        msg: 'voice connection resume refused; joining again from scratch',
+        cause: 'refused',
+        afterMs: 60,
+      },
+    ]);
+    expect(t.metrics.get('voice.resume_refused')).toBe(1);
+    expect(t.metrics.get('voice.stuck')).toBe(0);
+    // The session's own reconnect backoff spaces out the fresh join: nothing before it.
+    await wait(10);
+    expect(t.connects()).toBe(1);
+    await vi.waitFor(() => expect(t.connects()).toBe(2));
+    await vi.waitFor(() => expect(t.session.state).toBe('PLAYING'));
   });
 
   it('logs each catch-up with live at info level, and counts it', async () => {

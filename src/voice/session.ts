@@ -760,8 +760,14 @@ export class GuildSession {
     // `skippedMs`: audio the player dropped while the connection was down (playback stays live);
     // `caughtUpMs`: the backlog the live queue dropped at the same moment, back to its cushion.
     link.on('restored', (info) => this.#log.info(info, 'voice connection ready again'));
-    // Not ready for VOICE_STUCK_MS (30 s) after an interruption: one line per step, at most two per outage.
+    // Not ready for VOICE_STUCK_MS (30 s) after an interruption, or its resume refused by Discord's voice
+    // server: one line per step, at most two per outage.
     link.on('recovering', (info) => {
+      if (info.cause === 'refused') {
+        this.#d.metrics.inc('voice.resume_refused');
+        this.#log.warn(info, 'voice connection resume refused; joining again from scratch');
+        return;
+      }
       this.#d.metrics.inc('voice.stuck');
       this.#log.warn(
         info,
