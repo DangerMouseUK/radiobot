@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-04
+
+A security update for the WebSocket library the bot uses to talk to Discord, and a voice connection whose resume Discord refuses is back in seconds instead of about 30 s.
+
 ### Fixed
 
 - **A voice connection whose resume Discord refuses is back in seconds instead of about 30 s.** When Discord's voice connection closed and the voice library tried to resume it, Discord's voice server sometimes answered at once with an HTTP server error (such as 521 or 522). The resume could not succeed, but the bot waited until the connection had been stuck for 30 s before joining the voice channel again from scratch, so listeners heard about half a minute of silence. Now the bot joins again from scratch as soon as the resume is refused, with the usual reconnect delays, and logs `voice connection resume refused; joining again from scratch` as a warning. Only a server error during an interruption counts; a connection that hangs without one still waits for the 30 s check. It works the same with `VOICE_THREAD=worker`, and costs nothing per packet.
@@ -504,7 +508,8 @@ The following PRD acceptance items (§17, §20) are **open** for this release:
 - Encoding above the voice channel's bitrate setting (up to 510 kbps): the bitrate received by a listener's client has not been measured.
 - The rights and branding review (PRD §14) and the licence review of the redistributed image's binaries (FFmpeg) have not been done.
 
-[Unreleased]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.3...HEAD
+[Unreleased]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.4...HEAD
+[1.5.4]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.3...v1.5.4
 [1.5.3]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.0...v1.5.1
