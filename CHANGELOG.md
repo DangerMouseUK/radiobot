@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+
+- `ws`, the WebSocket library that discord.js and the voice library use for their connections to Discord, is updated to 8.23.1 (was 8.22.1). In versions before 8.23.0, the other end of a connection could flood it with pings while reading nothing back, so the automatic replies piled up in memory until the process ran out ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)). The bot connects only to Discord, so it was not exposed to an arbitrary peer, but the dependency audit rates the advisory high.
+
 ## [1.5.3] - 2026-11-20
 
 A voice connection stuck after a failed resume comes back about 15 s sooner, and the voice channel status is set again after Discord refuses a request.
