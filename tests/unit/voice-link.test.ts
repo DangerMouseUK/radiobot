@@ -92,6 +92,7 @@ vi.mock('../../src/shared/async.ts', () => ({ delay: () => Promise.resolve() }))
 const {
   DiscordVoiceLink,
   MAX_MISSED_FRAMES,
+  RESUME_STUCK_MS,
   VOICE_STUCK_MS,
   discordVoiceLinkFactory,
   guardConnection,
@@ -668,10 +669,10 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     };
   };
 
-  it(`joins again from scratch at ${VOICE_STUCK_MS / 1000} s when stuck waiting for a voice server`, async () => {
+  it(`joins again from scratch ${RESUME_STUCK_MS / 1000} s into a resume left waiting for a voice server`, async () => {
     const { connection, events } = await stuckAfterResume();
     expect(events.interrupted).toEqual([{ status: 'connecting', resuming: true, closeCode: 1006 }]);
-    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS - 1);
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS - 1);
     expect(events.recovering).toEqual([]);
     expect(events.lost).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
@@ -679,13 +680,109 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
     // join would only wait another 15 s. The session's handling of a lost link joins again from
     // scratch: a new voice session and server.
     expect(events.recovering).toEqual([
-      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: RESUME_STUCK_MS },
     ]);
     expect(events.lost).toEqual(['reconnect_failed']);
     expect(connection.state.status).toBe('destroyed');
     expect(connection.rejoins).toBe(0);
     expect(events.restored).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it(`joins again from scratch ${RESUME_STUCK_MS / 1000} s into a resume that hangs with no answer at all`, async () => {
+    vi.useFakeTimers();
+    const { connection, link } = await connect();
+    const ws = new EventEmitter();
+    connection.setState({ status: 'ready', networking: { state: { code: NetworkingStatusCode.Ready, ws } } });
+    const recovering: unknown[] = [];
+    const lost: string[] = [];
+    link.on('recovering', (info) => recovering.push(info));
+    link.on('lost', (reason) => lost.push(reason));
+    // The resume's new WebSocket never opens, closes or fails: the library waits on it with no limit.
+    ws.once('close', () =>
+      connection.setState({
+        status: 'connecting',
+        networking: { state: { code: NetworkingStatusCode.Resuming, ws: new EventEmitter() } },
+      }),
+    );
+    ws.emit('close', { code: 1006 });
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS - 1);
+    expect(recovering).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    // Straight to a fresh join: a rejoin would only drop the resume to wait on the gateway instead.
+    expect(recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'connecting', afterMs: RESUME_STUCK_MS },
+    ]);
+    expect(connection.rejoins).toBe(0);
+    expect(lost).toEqual(['reconnect_failed']);
+    expect(connection.state.status).toBe('destroyed');
+    // Once: the link and its timer are gone, and a late refusal of the abandoned resume changes nothing.
+    expect(vi.getTimerCount()).toBe(0);
+    connection.emit('error', new Error('Unexpected server response: 522'));
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 3);
+    expect(recovering).toHaveLength(1);
+    expect(lost).toEqual(['reconnect_failed']);
+  });
+
+  it('leaves alone a resume that comes back just before the shorter limit', async () => {
+    vi.useFakeTimers();
+    const { connection, link } = await connect();
+    const recovering: unknown[] = [];
+    const restored: unknown[] = [];
+    link.on('recovering', (info) => recovering.push(info));
+    link.on('restored', (info) => restored.push(info));
+    connection.setState({
+      status: 'connecting',
+      networking: { state: { code: NetworkingStatusCode.Resuming } },
+    });
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS - 1);
+    connection.setState({ status: 'ready', networking: { state: { code: NetworkingStatusCode.Ready } } });
+    expect(restored).toEqual([{ afterMs: RESUME_STUCK_MS - 1, skippedMs: 0, caughtUpMs: 0 }]);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 2);
+    expect(recovering).toEqual([]);
+    expect(connection.rejoins).toBe(0);
+    expect(connection.state.status).toBe('ready');
+  });
+
+  it(`gives a resume that moved on to a new voice server the ordinary ${VOICE_STUCK_MS / 1000} s`, async () => {
+    const { connection, events } = await stuckAfterResume();
+    unanswered(connection);
+    // Discord answered the voice join with a voice server: the library is setting up a new connection
+    // (identify, UDP, DAVE), which is getting somewhere and may take longer than a resume.
+    await vi.advanceTimersByTimeAsync(2_000);
+    connection.setState({
+      status: 'connecting',
+      networking: { state: { code: NetworkingStatusCode.Identifying } },
+    });
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS);
+    expect(events.recovering).toEqual([]);
+    // Still the one timer, now set for the rest of the ordinary time.
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS - RESUME_STUCK_MS - 2_000 - 1);
+    expect(events.recovering).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    // The new connection never became ready: the ordinary first step, timed from the start.
+    expect(events.recovering).toEqual([
+      { step: 'rejoin', cause: 'stuck', status: 'connecting', afterMs: VOICE_STUCK_MS },
+    ]);
+    expect(connection.rejoins).toBe(1);
+  });
+
+  it(`joins again from scratch at ${VOICE_STUCK_MS / 1000} s when an interruption that wasn't a resume waits for a voice server`, async () => {
+    vi.useFakeTimers();
+    const { connection, link } = await connect();
+    const recovering: unknown[] = [];
+    link.on('recovering', (info) => recovering.push(info));
+    // The voice WebSocket closed with a code the library doesn't resume after: straight to signalling.
+    connection.setState({ status: 'signalling' });
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS - 1);
+    expect(recovering).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+    ]);
+    expect(connection.rejoins).toBe(0);
   });
 
   it('rejoins first when the library is not already waiting on Discord, then joins from scratch', async () => {
@@ -747,9 +844,10 @@ describe('DiscordVoiceLink: a connection that never becomes ready again', () => 
   it('times the whole outage, not each state the connection passes through', async () => {
     const { connection, events } = await stuckAfterResume();
     unanswered(connection);
-    await vi.advanceTimersByTimeAsync(20_000);
-    connection.setState({ status: 'connecting' });
+    // A voice server came, so the resume's shorter limit passes without a step.
     await vi.advanceTimersByTimeAsync(5_000);
+    connection.setState({ status: 'connecting' });
+    await vi.advanceTimersByTimeAsync(20_000);
     connection.setState({ status: 'signalling' });
     await vi.advanceTimersByTimeAsync(5_000);
     expect(events.recovering).toEqual([
@@ -871,11 +969,11 @@ describe('DiscordVoiceLink: a resume that Discord refuses', () => {
 
   it('acts on a refusal that comes late in the interruption, or after the move to signalling', async () => {
     const late = await resuming();
-    await vi.advanceTimersByTimeAsync(19_000);
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS - 1);
     refuse(late.connection, 522);
     await vi.advanceTimersByTimeAsync(0);
     expect(late.events.recovering).toEqual([
-      { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 19_000 },
+      { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: RESUME_STUCK_MS - 1 },
     ]);
     vi.useRealTimers();
 
@@ -909,13 +1007,30 @@ describe('DiscordVoiceLink: a resume that Discord refuses', () => {
     connection.emit('error', refusal(403));
     connection.emit('error', new Error('read ECONNRESET'));
     connection.setState({ status: 'signalling' });
-    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS - 1);
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS - 1);
     expect(events.recovering).toEqual([]);
     expect(events.lost).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
     expect(events.recovering).toEqual([
-      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: VOICE_STUCK_MS },
+      { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: RESUME_STUCK_MS },
     ]);
+  });
+
+  it('does not wait for a refusal that would come only after the shorter limit', async () => {
+    const { connection, events } = await resuming();
+    // The proxy in front of a quiet voice server gives up only after about 20 s, with a 522. The
+    // resume is still waiting on it when the stuck timer looks, so the link acts then.
+    await vi.advanceTimersByTimeAsync(RESUME_STUCK_MS);
+    expect(events.recovering).toEqual([
+      { step: 'fresh', cause: 'stuck', status: 'connecting', afterMs: RESUME_STUCK_MS },
+    ]);
+    expect(events.lost).toEqual(['reconnect_failed']);
+    // The refusal that would have arrived later finds no link: nothing more happens.
+    await vi.advanceTimersByTimeAsync(10_000);
+    connection.emit('error', refusal(522));
+    await vi.advanceTimersByTimeAsync(VOICE_STUCK_MS * 2);
+    expect(events.recovering).toHaveLength(1);
+    expect(events.lost).toEqual(['reconnect_failed']);
   });
 
   it('ignores a refusal outside an interruption, and forgets one once the connection is back', async () => {
