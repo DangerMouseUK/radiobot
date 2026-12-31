@@ -46,7 +46,8 @@ export interface VoiceLinkEvents {
   restored: [info: VoiceRestore];
   /**
    * The link is acting on a connection that isn't coming back by itself: not ready for
-   * `VOICE_STUCK_MS`, or its resume refused by Discord's voice server.
+   * `VOICE_STUCK_MS` (`RESUME_STUCK_MS` for a resume), its resume refused by Discord's voice server, or
+   * its voice session no longer valid (close code 4006).
    */
   recovering: [info: VoiceRecovery];
   /** The live queue dropped audio to stay near live (the connect burst, or a backlog after a break). */
@@ -84,15 +85,19 @@ export interface VoiceRecovery {
    * `rejoin`: asks Discord for a voice server on the same connection (only when the library isn't
    * already waiting for one). `fresh`: the link gives the connection up and the session joins from
    * scratch (a new voice session, so a new voice server); straight away when the connection is
-   * stuck in `signalling` or its resume was refused, or after a rejoin that didn't bring it back.
+   * stuck in `signalling`, its resume was refused or its voice session is no longer valid, or after a
+   * rejoin that didn't bring it back.
    */
   step: 'rejoin' | 'fresh';
   /**
-   * `stuck`: not ready `VOICE_STUCK_MS` into the interruption. `refused`: during the interruption,
+   * `stuck`: not ready `VOICE_STUCK_MS` into the interruption (`RESUME_STUCK_MS` into one that began
+   * as a resume, while the library is still waiting on Discord). `refused`: during the interruption,
    * Discord's voice server answered the voice WebSocket's handshake with an HTTP server error
    * (5xx, such as 521 or 522), so the library gave the resume up and is waiting on Discord again.
+   * `invalid`: Discord's voice server closed the voice WebSocket with 4006 (the voice session is no
+   * longer valid), so the library is waiting on Discord for an answer to the same voice join again.
    */
-  cause: 'stuck' | 'refused';
+  cause: 'stuck' | 'refused' | 'invalid';
   /** The connection's status when the link acted (`signalling`, `connecting` …). */
   status: string;
   /** How long the connection had not been ready, ms. */
@@ -101,17 +106,43 @@ export interface VoiceRecovery {
 
 /**
  * How long the voice connection may stay not ready after an interruption before the link steps in.
- * The library's own resume is back within a second or two; a reconnect after a disconnect is
- * given 2 s plus 15 s for Ready (`#onDisconnected`), and a first join 20 s (`connect`). 30 s lets
- * all of those finish and still bounds the silence: without it, a resume whose rejoin Discord never
- * answers (the library re-sends the gateway's voice join once and then waits in `signalling`
- * with no timeout of its own) stays silent until something else happens, which can be hours.
- * A resume that does get somewhere is back in well under a second, so 30 s never cuts across one.
+ * A reconnect after a disconnect is given 2 s plus 15 s for Ready (`#onDisconnected`), a first join
+ * 20 s (`connect`), and a connection to a new voice server goes through the same identify, UDP and
+ * DAVE set-up as a first join. 30 s lets all of those finish and still bounds the silence: without
+ * it, a connection whose voice join Discord never answers (the library re-sends the gateway's voice
+ * join once and then waits in `signalling` with no timeout of its own) stays silent until something
+ * else happens, which can be hours. An interruption that began as a resume has a shorter limit,
+ * `RESUME_STUCK_MS`.
  */
 export const VOICE_STUCK_MS = 30_000;
 
+/**
+ * How long an interruption that began as a voice WebSocket resume may last while the library is
+ * still waiting on Discord (its resume unanswered, or in `signalling` after giving it up) before the
+ * link joins again from scratch. A resume that works is one TCP, TLS and WebSocket handshake to the
+ * voice server the bot was already using, then one Resume and its answer: back in well under a
+ * second (a quarter of a second at most, typically under a tenth). The library sets no time limit on
+ * it (its WebSocket has no handshake timeout), so a voice server that has gone quiet holds the resume
+ * open until the TCP connection gives up, or until the proxy in front of it gives up and answers with
+ * an HTTP 522, about 20 s in; either way, the library then waits in `signalling` for a voice server
+ * that, in that state, Discord doesn't send. 10 s is forty times the slowest resume that works,
+ * outlasts three lost handshake packets (TCP retries a lost SYN after 1, 3 and 7 s) and the 5 s the
+ * library's own guide allows a disconnected connection to start reconnecting, and is still half the
+ * time to that 522. A resume cut short costs one fresh join, a few seconds; the link acts at most
+ * once per interruption, and the session's reconnect backoff spaces out the fresh joins.
+ */
+export const RESUME_STUCK_MS = 10_000;
+
 /** How long a rejoin is given to make the connection ready, ms. */
 const REJOIN_WAIT_MS = 15_000;
+
+/**
+ * Discord's voice WebSocket close code for a voice session that is no longer valid. The library
+ * doesn't resume after it (it resumes only after codes below 4000 and 4015): it closes its
+ * networking, moves to `signalling` and sends the gateway the same voice join again, for the same
+ * channel. The bot's voice state hasn't changed, so Discord doesn't answer it with a voice server.
+ */
+export const SESSION_NO_LONGER_VALID = 4006;
 
 /** The `ws` library's error for a WebSocket handshake answered with an HTTP status other than 101. */
 const HANDSHAKE_REFUSED = /^Unexpected server response: (\d{3})$/;
@@ -266,7 +297,10 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
   #expectingAudio = false;
   #reconnecting = false;
   #destroyed = false;
-  /** Fires `VOICE_STUCK_MS` into an interruption (and every `VOICE_STUCK_MS` after) while not ready. */
+  /**
+   * Fires `VOICE_STUCK_MS` into an interruption (`RESUME_STUCK_MS` into one that began as a resume),
+   * and every `VOICE_STUCK_MS` after, while not ready.
+   */
   #stuckTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #timing = new PacketTiming();
   /**
@@ -279,8 +313,14 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
     skippedMs: number;
     /** When the player entered its current status during the outage. */
     mark: number;
-    /** Discord's voice server refused a handshake (5xx) during the outage, and the link hasn't acted yet. */
-    refused: boolean;
+    /** The interruption began as a voice WebSocket resume: the stuck timer's first look is sooner. */
+    resume: boolean;
+    /**
+     * Why the connection can't come back by itself, found during the outage, while the link hasn't
+     * acted on it yet: Discord's voice server refused a handshake (5xx), or closed the voice
+     * WebSocket with 4006. Null when nothing says so (the stuck timer is then the only check).
+     */
+    pending: 'refused' | 'invalid' | null;
   } | null = null;
   /** The close code of the voice WebSocket that closed last, read when the interruption begins. */
   #closeCode: number | null = null;
@@ -344,7 +384,7 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
       if (state.status === VoiceConnectionStatus.Disconnected) {
         void this.#reconnect(() => this.#onDisconnected(state));
       } else if (state.status === VoiceConnectionStatus.Destroyed) this.#markLost('destroyed');
-      else if (this.#outage?.refused) this.#actOnRefusal();
+      else if (this.#outage?.pending) this.#actOnPending();
     };
     connection.on('stateChange', this.#onConnectionState);
     this.#onConnectionError = (error) => {
@@ -416,21 +456,47 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
   }
 
   /**
-   * Checks on the connection `VOICE_STUCK_MS` after it stopped being ready, then every
-   * `VOICE_STUCK_MS` while it still isn't. One timer per interruption, nothing per packet.
+   * Checks on the connection `ms` after it stopped being ready (`VOICE_STUCK_MS`, or
+   * `RESUME_STUCK_MS` for a resume), then every `VOICE_STUCK_MS` while it still isn't. One timer per
+   * interruption, nothing per packet.
    */
-  #armStuckTimer(): void {
+  #armStuckTimer(ms = VOICE_STUCK_MS): void {
     this.#clearStuckTimer();
     const timer = setTimeout(() => {
       this.#stuckTimer = null;
-      if (this.#destroyed || this.ready || !this.#outage) return;
-      this.#armStuckTimer();
-      // A recovery already under way (the reconnect loop after a disconnect) is bounded: look again later.
-      if (this.#reconnecting) return;
-      void this.#reconnect(() => this.#onStuck());
-    }, VOICE_STUCK_MS);
+      this.#checkStuck();
+    }, ms);
     timer.unref?.();
     this.#stuckTimer = timer;
+  }
+
+  /** The stuck timer fired: acts on a connection still not ready, or looks again later. */
+  #checkStuck(): void {
+    const outage = this.#outage;
+    if (this.#destroyed || this.ready || !outage) return;
+    const afterMs = this.#outageMs();
+    // A resume the library has moved on from, to a connection that is getting somewhere (Discord sent a
+    // voice server, and it is being set up afresh), is given the ordinary time, counted from the start.
+    if (outage.resume && afterMs < VOICE_STUCK_MS && !this.#waitingOnDiscord()) {
+      this.#armStuckTimer(VOICE_STUCK_MS - afterMs);
+      return;
+    }
+    this.#armStuckTimer();
+    // A recovery already under way (the reconnect loop after a disconnect) is bounded: look again later.
+    if (this.#reconnecting) return;
+    void this.#reconnect(() => this.#onStuck());
+  }
+
+  /**
+   * Whether the library is waiting for an answer from Discord that it may never get: still on its
+   * resume (the voice server hasn't answered the resume's new WebSocket), or in `signalling` (its
+   * gateway voice join hasn't brought a voice server).
+   */
+  #waitingOnDiscord(): boolean {
+    const state = this.connection.state;
+    if (state.status === VoiceConnectionStatus.Signalling) return true;
+    const net = 'networking' in state ? state.networking?.state : undefined;
+    return net?.code === NetworkingStatusCode.Resuming;
   }
 
   #clearStuckTimer(): void {
@@ -439,15 +505,16 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
   }
 
   /**
-   * The connection has been not ready for `VOICE_STUCK_MS` and nothing else is recovering it: it
-   * is waiting on Discord for something that isn't coming.
+   * The connection has been not ready for `VOICE_STUCK_MS` (`RESUME_STUCK_MS` for a resume) and
+   * nothing else is recovering it: it is waiting on Discord for something that isn't coming.
    *
    * In `signalling` (the usual case: a resume whose own socket closed or was refused), the library
    * has already sent the gateway's voice join and is waiting for a voice server. A `rejoin()` would
    * only send the same join again, and Discord didn't answer the first, so the link gives the
    * connection up at once and the session's handling of a lost link joins again from scratch (a new
    * voice session, so a new voice server), with its own backoff and notice if Discord's voice
-   * service is down.
+   * service is down. The same goes for a resume still waiting on its voice server: a rejoin would
+   * drop it to wait on the gateway in the same way, so the link joins again from scratch at once.
    *
    * In any other status (typically `connecting`: the library has a voice server, but its networking
    * never became ready, as after a move whose reconnect stalls) the library hasn't asked Discord for
@@ -455,7 +522,7 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
    * that isn't ready within `REJOIN_WAIT_MS`, the link gives the connection up as above.
    */
   async #onStuck(): Promise<void> {
-    if (this.connection.state.status !== VoiceConnectionStatus.Signalling) {
+    if (!this.#waitingOnDiscord()) {
       this.emit('recovering', {
         step: 'rejoin',
         cause: 'stuck',
@@ -503,30 +570,32 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
   #noteRefusal(error: Error): void {
     if (this.#destroyed || !this.#outage || this.ready) return;
     if (refusedHandshakeStatus(error) === null) return;
-    this.#outage.refused = true;
-    this.#actOnRefusal();
+    this.#outage.pending ??= 'refused';
+    this.#actOnPending();
   }
 
   /**
-   * The resume's handshake was refused, so the library closes its networking, re-sends the gateway's
-   * voice join and waits in `signalling` for a voice server, with no timeout of its own: the case the
-   * stuck timer finds 30 s later. Discord refusing the resume says it isn't coming back, so the link
-   * joins again from scratch now, once the connection is in `signalling` (the refusal's error comes
-   * just before the close that puts it there). Once per interruption, and never while a reconnect is
-   * under way; the session's backoff spaces out the fresh joins. The stuck timer stays armed as the
-   * backstop for a connection that hangs without an error.
+   * The resume's handshake was refused, or Discord's voice server closed the voice WebSocket with
+   * 4006 (the voice session is no longer valid). Either way the library closes its networking,
+   * re-sends the gateway's voice join and waits in `signalling` for a voice server, with no timeout
+   * of its own: the case the stuck timer finds later. Both say the connection isn't coming back, so
+   * the link joins again from scratch now, once the connection is in `signalling` (a refusal's error
+   * comes just before the close that puts it there). Once per interruption, and never while a
+   * reconnect is under way; the session's backoff spaces out the fresh joins. The stuck timer stays
+   * armed as the backstop for a connection that hangs without either.
    */
-  #actOnRefusal(): void {
+  #actOnPending(): void {
     const outage = this.#outage;
-    if (!outage?.refused || this.#destroyed || this.ready || this.#reconnecting) return;
+    const cause = outage?.pending;
+    if (!cause || this.#destroyed || this.ready || this.#reconnecting) return;
     if (this.connection.state.status !== VoiceConnectionStatus.Signalling) return;
-    outage.refused = false;
+    outage.pending = null;
     // Deferred: this runs inside the library's own handling of the close, which goes on to send the
     // gateway's voice join from the state it has just set; a connection destroyed under it would throw.
     queueMicrotask(() => {
       if (this.#outage !== outage || this.#destroyed || this.ready || this.#reconnecting) return;
       if (this.connection.state.status !== VoiceConnectionStatus.Signalling) return;
-      void this.#reconnect(async () => this.#joinAfresh('refused'));
+      void this.#reconnect(async () => this.#joinAfresh(cause));
     });
   }
 
@@ -575,7 +644,9 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
 
   /**
    * Notes the close code of each voice WebSocket the connection uses. The listener goes first, so
-   * the code is known before the library reacts to the close (and moves the connection on).
+   * the code is known before the library reacts to the close (and moves the connection on). A 4006
+   * from the socket of a resume already under way is noted on the outage straight away; one that
+   * starts an interruption is read when it begins.
    */
   #watchSocket(state: VoiceConnectionState): void {
     const net = 'networking' in state ? state.networking?.state : undefined;
@@ -586,7 +657,9 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
     this.#watchedSockets.add(ws);
     ws.prependOnceListener('close', (event: { code?: unknown } | undefined) => {
       // The library closes a socket it has replaced (code 1000) after the fact: that isn't news.
-      if (this.#socket === ws) this.#closeCode = typeof event?.code === 'number' ? event.code : null;
+      if (this.#socket !== ws) return;
+      this.#closeCode = typeof event?.code === 'number' ? event.code : null;
+      if (this.#closeCode === SESSION_NO_LONGER_VALID && this.#outage) this.#outage.pending ??= 'invalid';
     });
   }
 
@@ -600,8 +673,9 @@ export class DiscordVoiceLink extends EventEmitter<VoiceLinkEvents> implements V
     const closeCode = this.#closeCode;
     this.#closeCode = null;
     const now = Date.now();
-    this.#outage = { since: now, skippedMs: 0, mark: now, refused: false };
-    this.#armStuckTimer();
+    const pending = closeCode === SESSION_NO_LONGER_VALID ? 'invalid' : null;
+    this.#outage = { since: now, skippedMs: 0, mark: now, resume: resuming, pending };
+    this.#armStuckTimer(resuming ? RESUME_STUCK_MS : VOICE_STUCK_MS);
     this.emit('interrupted', { status: state.status, resuming, closeCode });
   }
 
