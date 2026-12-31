@@ -98,7 +98,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           # A release always takes Debian's latest fixes (the base stage's `apt-get upgrade`), never a cached layer.
-          no-cache-filters: base
+          # The runtime stage too: its cached layers would bring back the old base they were built on.
+          no-cache-filters: base,runtime
       - name: Smoke test image (FFmpeg with libopus, config validation)
         run: |
           docker run --rm --entrypoint ffmpeg radio-bot:ci -hide_banner -encoders | grep -q libopus
@@ -176,7 +177,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           # As above, and for the arm64 image too, which the scanned build doesn't make.
-          no-cache-filters: base
+          no-cache-filters: base,runtime
       - uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ env.IMAGE }}
