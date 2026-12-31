@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-31
+
+Security updates, including Debian's fixed FFmpeg in the image, and a voice connection that doesn't come back after a resume or a 4006 close is rejoined much sooner.
+
 ### Fixed
 
 - **A voice connection whose resume never comes back is back after about 10 s instead of about 30 s.** When Discord's voice connection closed, the voice library tried to resume it, and the resume got no answer (or an answer only after a long wait, such as an HTTP 522 about 20 s in), the bot waited until the connection had been down for 30 s before joining the voice channel again from scratch, so listeners heard about half a minute of silence. A resume that works is back in well under a second, so the bot now joins again from scratch once a resume has been waiting on Discord for 10 s, logged as before (`voice connection stuck; joining again from scratch`). Listeners hear about 10 s plus the new join. If the voice library has moved on from the resume to a new voice server by then, that connection is given the full 30 s as before, and any other kind of interruption still has 30 s. The bot still acts at most once per interruption, with the usual reconnect delays. It works the same with `VOICE_THREAD=worker`, and costs nothing per packet.
@@ -520,7 +524,8 @@ The following PRD acceptance items (§17, §20) are **open** for this release:
 - Encoding above the voice channel's bitrate setting (up to 510 kbps): the bitrate received by a listener's client has not been measured.
 - The rights and branding review (PRD §14) and the licence review of the redistributed image's binaries (FFmpeg) have not been done.
 
-[Unreleased]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.4...HEAD
+[Unreleased]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.5...HEAD
+[1.5.5]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.4...v1.5.5
 [1.5.4]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.3...v1.5.4
 [1.5.3]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/DangerMouseUK/radiobot/compare/v1.5.1...v1.5.2
