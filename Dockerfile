@@ -24,7 +24,8 @@ FROM node:24.22.3-trixie-slim AS base
 # `upgrade` applies Debian's security fixes to the base image's own packages (zlib, for example),
 # which can come out before a new base image does; the image scan fails on any with a fix available.
 # A cached copy of this layer keeps the packages of the day it was built, so the security scan and
-# releases rebuild this stage every time (`no-cache-filters: base` in their workflows); CI reuses it.
+# releases rebuild this stage and the runtime stage on top of it every time (`no-cache-filters:
+# base,runtime` in their workflows: a cached runtime layer brings its old base back); CI reuses them.
 # DEBIAN_FRONTEND only for this command: an upgrade must never stop to ask about a config file.
 RUN export DEBIAN_FRONTEND=noninteractive \
   && apt-get update \
