@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+
+- The Docker image takes Debian's FFmpeg 7.1.6 (`7:7.1.6-0+deb13u1`; the 1.5.4 image has 7.1.5), which fixes a long list of high and critical vulnerabilities in FFmpeg, for example [CVE-2026-135736](https://security-tracker.debian.org/tracker/CVE-2026-135736). The bot decodes every station with FFmpeg, so update when the next release is out. On a bare-metal install, FFmpeg comes from your own system: update it there (`sudo apt update && sudo apt upgrade` on Debian or Ubuntu).
+- The security scan and releases now really build the image with Debian's latest fixes. When the bot's own files hadn't changed, the build put the freshly updated packages aside and used cached layers with the old ones, so the scan kept finding the old FFmpeg, and a release could have been built with it.
+- `ws`, the WebSocket library that discord.js and the voice library use for their connections to Discord, is updated to 8.23.4 (was 8.23.1). It fixes four ways for the other end of a connection to exhaust the process's memory, crash it or block it ([GHSA-rx28-c24h-x234](https://github.com/advisories/GHSA-rx28-c24h-x234), [GHSA-w7p6-25gg-jppr](https://github.com/advisories/GHSA-w7p6-25gg-jppr), [GHSA-8862-65x6-997w](https://github.com/advisories/GHSA-8862-65x6-997w), [GHSA-25qv-j4h4-x525](https://github.com/advisories/GHSA-25qv-j4h4-x525)). The bot connects only to Discord, so it was not exposed to an arbitrary peer, but the dependency audit rates them high.
+- `vite`, which only the tests use (through Vitest), is updated to 8.3.7 (was 8.3.5) for a critical vulnerability in its development server ([GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)). The bot and its Docker image don't contain it.
+
 ## [1.5.4] - 2026-12-04
 
 A security update for the WebSocket library the bot uses to talk to Discord, and a voice connection whose resume Discord refuses is back in seconds instead of about 30 s.
