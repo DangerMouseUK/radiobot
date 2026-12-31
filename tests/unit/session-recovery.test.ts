@@ -317,6 +317,28 @@ describe('GuildSession: connection state', () => {
     expect(t.metrics.get('voice.stuck')).toBe(2);
   });
 
+  it('warns when a voice session no longer valid makes the link join again from scratch', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const t = setup({ logs, timings: { reconnectBackoff: [40, 40] } });
+    await t.session.play('mypack:my-station', 'voice-1', 'u1');
+    const link = t.links[0]!;
+    link.emit('interrupted', { status: 'signalling', resuming: false, closeCode: 4006 });
+    link.emit('recovering', { step: 'fresh', cause: 'invalid', status: 'signalling', afterMs: 0 });
+    link.emit('lost', 'reconnect_failed');
+    expect(logs.filter((l) => /^voice (connection|session)/.test(String(l.msg)))).toMatchObject([
+      { level: 30, msg: 'voice connection interrupted; reconnecting', closeCode: 4006 },
+      { level: 40, msg: 'voice session no longer valid; joining again from scratch', cause: 'invalid' },
+    ]);
+    expect(t.metrics.get('voice.session_invalid')).toBe(1);
+    expect(t.metrics.get('voice.stuck')).toBe(0);
+    expect(t.metrics.get('voice.resume_refused')).toBe(0);
+    // The session's own reconnect backoff spaces out the fresh join.
+    await wait(10);
+    expect(t.connects()).toBe(1);
+    await vi.waitFor(() => expect(t.connects()).toBe(2));
+    await vi.waitFor(() => expect(t.session.state).toBe('PLAYING'));
+  });
+
   it('warns when a refused resume makes the link join again from scratch, and rejoins after the backoff', async () => {
     const logs: Array<Record<string, unknown>> = [];
     const t = setup({ logs, timings: { reconnectBackoff: [40, 40] } });

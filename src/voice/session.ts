@@ -761,12 +761,17 @@ export class GuildSession {
     // `caughtUpMs`: the backlog the live queue dropped at the same moment, back to its cushion.
     link.on('restored', (info) => this.#log.info(info, 'voice connection ready again'));
     // Not ready for VOICE_STUCK_MS (30 s; RESUME_STUCK_MS, 10 s, for a resume still waiting on Discord)
-    // after an interruption, or its resume refused by Discord's voice
-    // server: one line per step, at most two per outage.
+    // after an interruption, its resume refused by Discord's voice server, or its voice session no
+    // longer valid (close code 4006): one line per step, at most two per outage.
     link.on('recovering', (info) => {
       if (info.cause === 'refused') {
         this.#d.metrics.inc('voice.resume_refused');
         this.#log.warn(info, 'voice connection resume refused; joining again from scratch');
+        return;
+      }
+      if (info.cause === 'invalid') {
+        this.#d.metrics.inc('voice.session_invalid');
+        this.#log.warn(info, 'voice session no longer valid; joining again from scratch');
         return;
       }
       this.#d.metrics.inc('voice.stuck');

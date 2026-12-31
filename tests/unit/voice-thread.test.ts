@@ -528,10 +528,12 @@ describe('VoiceThread: audio', () => {
     const rejoin = { step: 'rejoin', cause: 'stuck', status: 'signalling', afterMs: 30_000 } as const;
     const fresh = { step: 'fresh', cause: 'stuck', status: 'signalling', afterMs: 45_000 } as const;
     const refused = { step: 'fresh', cause: 'refused', status: 'signalling', afterMs: 60 } as const;
+    const invalid = { step: 'fresh', cause: 'invalid', status: 'signalling', afterMs: 0 } as const;
     h.links[0]!.emit('recovering', rejoin);
     h.links[0]!.emit('recovering', fresh);
     h.links[0]!.emit('recovering', refused);
-    await vi.waitFor(() => expect(seen).toEqual([rejoin, fresh, refused]));
+    h.links[0]!.emit('recovering', invalid);
+    await vi.waitFor(() => expect(seen).toEqual([rejoin, fresh, refused, invalid]));
   });
 
   it('tells the worker’s live queue how much audio arrives in one go', async () => {
